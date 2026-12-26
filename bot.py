@@ -2,113 +2,219 @@
 import os
 import sys
 import time
-import socket
+import shutil
 import subprocess
-import importlib.util
-import threading
+import tempfile
+from pathlib import Path
 
-# Automatically install dependencies
-DEPENDENCIES = {
-    "dotenv": "python-dotenv",
-    "mcstatus": "mcstatus"
-}
+# ==========================================
+# GLARECLOUD MINECRAFT STRESS TESTER
+# Python + Mineflayer
+# ==========================================
 
-for module, package in DEPENDENCIES.items():
-    if importlib.util.find_spec(module) is None:
-        print(f"[SETUP] Installing {package}...")
-        subprocess.check_call([
-            sys.executable, "-m", "pip", "install", package
-        ])
+def load_env():
+    env = Path(".env")
+    if not env.exists():
+        raise FileNotFoundError(".env file not found!")
 
-from dotenv import load_dotenv
-from mcstatus import JavaServer
+    for line in env.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
 
-load_dotenv()
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
-HOST = os.getenv("SERVER_HOST", "localhost")
+
+load_env()
+
+HOST = os.getenv("SERVER_HOST", "127.0.0.1")
 PORT = int(os.getenv("SERVER_PORT", "25565"))
+VERSION = os.getenv("MINECRAFT_VERSION", "1.21.4")
 PREFIX = os.getenv("BOT_PREFIX", "StressTest")
-BOT_COUNT = int(os.getenv("BOT_COUNT", "2"))
-JOIN_DELAY = float(os.getenv("JOIN_DELAY", "5"))
+COUNT = int(os.getenv("BOT_COUNT", "2"))
+DELAY = max(5, float(os.getenv("JOIN_DELAY", "5")))
 DURATION = int(os.getenv("TEST_DURATION", "120"))
+RECONNECT = os.getenv("AUTO_RECONNECT", "false").lower() == "true"
 
-running = True
-stats = {
-    "checks": 0,
-    "online": 0,
-    "offline": 0,
-    "errors": 0
+# Conservative client limit
+if COUNT < 1 or COUNT > 2:
+    raise ValueError("This test version supports 1-2 clients only.")
+
+if PORT < 1 or PORT > 65535:
+    raise ValueError("Invalid server port.")
+
+if DURATION < 1:
+    raise ValueError("TEST_DURATION must be positive.")
+
+if not shutil.which("node") or not shutil.which("npm"):
+    print("Node.js and npm are required.")
+    print("Ubuntu/Debian: sudo apt install nodejs npm")
+    sys.exit(1)
+
+WORKDIR = Path(tempfile.gettempdir()) / "minecraft-python-tester"
+WORKDIR.mkdir(exist_ok=True)
+
+JS_FILE = WORKDIR / "client.js"
+
+JS_CODE = r"""
+const mineflayer = require('mineflayer');
+
+const host = process.env.SERVER_HOST;
+const port = Number(process.env.SERVER_PORT);
+const version = process.env.MINECRAFT_VERSION;
+const prefix = process.env.BOT_PREFIX;
+const count = Number(process.env.BOT_COUNT);
+const delay = Number(process.env.JOIN_DELAY) * 1000;
+const duration = Number(process.env.TEST_DURATION) * 1000;
+
+let clients = [];
+let stopping = false;
+
+function log(name, message) {
+    console.log(`[${new Date().toLocaleTimeString()}] [${name}] ${message}`);
 }
 
-def log(message):
-    print(
-        time.strftime("[%H:%M:%S]"),
-        message,
-        flush=True
-    )
+function createBot(index) {
+    if (stopping) return;
 
-def check_server():
-    global running
+    const username = `${prefix}${index}`;
 
-    while running:
-        try:
-            server = JavaServer(HOST, PORT)
-            status = server.status()
+    const bot = mineflayer.createBot({
+        host,
+        port,
+        username,
+        version,
+        auth: 'offline',
+        hideErrors: false
+    });
 
-            stats["checks"] += 1
-            stats["online"] += 1
+    clients.push(bot);
 
-            log(
-                f"[ONLINE] {HOST}:{PORT} | "
-                f"Latency: {status.latency:.2f} ms | "
-                f"Players: {status.players.online}/"
-                f"{status.players.max}"
-            )
+    bot.once('login', () => {
+        log(username, 'Logged in successfully.');
+    });
 
-        except Exception as error:
-            stats["errors"] += 1
-            stats["offline"] += 1
-            log(f"[ERROR] Server unavailable: {error}")
+    bot.once('spawn', () => {
+        log(username, 'Spawned in the Minecraft world.');
+    });
 
-        time.sleep(JOIN_DELAY)
+    bot.on('kicked', (reason) => {
+        log(username, `Kicked: ${JSON.stringify(reason)}`);
+    });
+
+    bot.on('error', (error) => {
+        log(username, `Error: ${error.message}`);
+    });
+
+    bot.on('end', (reason) => {
+        log(username, `Disconnected: ${reason || 'Connection ended'}`);
+    });
+}
+
+async function main() {
+    console.log('================================');
+    console.log(' MINECRAFT PLAYER SESSION TEST ');
+    console.log('================================');
+    console.log(`Server: ${host}:${port}`);
+    console.log(`Version: ${version}`);
+    console.log(`Clients: ${count}`);
+    console.log('================================');
+
+    for (let i = 1; i <= count; i++) {
+        if (stopping) break;
+
+        createBot(i);
+
+        if (i < count) {
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
+    }
+
+    setTimeout(() => {
+        stopping = true;
+        console.log('\nTest duration completed. Disconnecting clients...');
+
+        for (const bot of clients) {
+            try {
+                bot.quit('Stress test completed');
+            } catch (_) {}
+        }
+
+        setTimeout(() => process.exit(0), 2000);
+    }, duration);
+}
+
+process.on('SIGINT', () => {
+    stopping = true;
+
+    for (const bot of clients) {
+        try {
+            bot.quit('Test stopped');
+        } catch (_) {}
+    }
+
+    setTimeout(() => process.exit(0), 1000);
+});
+
+main().catch(error => {
+    console.error(error);
+    process.exit(1);
+});
+"""
 
 def main():
-    global running
+    print("[SETUP] Preparing Mineflayer...")
 
-    log("=" * 45)
-    log("GLARECLOUD MINECRAFT STRESS TESTER")
-    log("=" * 45)
+    package_file = WORKDIR / "package.json"
 
-    log(f"Server: {HOST}:{PORT}")
-    log(f"Bot naming preview: {PREFIX}1 - {PREFIX}{BOT_COUNT}")
-    log(f"Monitoring interval: {JOIN_DELAY}s")
-    log(f"Test duration: {DURATION}s")
+    if not package_file.exists():
+        subprocess.run(
+            ["npm", "init", "-y"],
+            cwd=WORKDIR,
+            check=True
+        )
 
-    log("Starting controlled server monitoring...")
+    package_dir = WORKDIR / "node_modules" / "mineflayer"
 
-    worker = threading.Thread(
-        target=check_server,
-        daemon=True
+    if not package_dir.exists():
+        subprocess.run(
+            ["npm", "install", "mineflayer"],
+            cwd=WORKDIR,
+            check=True
+        )
+
+    JS_FILE.write_text(JS_CODE)
+
+    environment = os.environ.copy()
+
+    environment.update({
+        "SERVER_HOST": HOST,
+        "SERVER_PORT": str(PORT),
+        "MINECRAFT_VERSION": VERSION,
+        "BOT_PREFIX": PREFIX,
+        "BOT_COUNT": str(COUNT),
+        "JOIN_DELAY": str(DELAY),
+        "TEST_DURATION": str(DURATION),
+        "AUTO_RECONNECT": str(RECONNECT).lower()
+    })
+
+    print("[START] Launching Minecraft clients...")
+
+    process = subprocess.Popen(
+        ["node", str(JS_FILE)],
+        cwd=WORKDIR,
+        env=environment
     )
-    worker.start()
 
     try:
-        time.sleep(DURATION)
-
+        process.wait()
     except KeyboardInterrupt:
-        log("Test stopped by user.")
+        process.terminate()
+        process.wait()
 
-    finally:
-        running = False
-        worker.join(timeout=2)
+    print("[STOP] Test finished.")
 
-        log("=" * 45)
-        log("TEST RESULTS")
-        log("=" * 45)
-        log(f"Successful checks: {stats['online']}")
-        log(f"Failed checks: {stats['offline']}")
-        log(f"Total errors: {stats['errors']}")
-        log("Test completed.")
 
 if __name__ == "__main__":
     main()
